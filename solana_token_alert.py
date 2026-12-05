@@ -24,6 +24,21 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN")
 TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID",   "YOUR_CHAT_ID")
 HELIUS_API_KEY     = os.getenv("HELIUS_API_KEY",      "YOUR_HELIUS_KEY")
 
+# GMGN API — auto-detected from ~/.config/gmgn/.env or GMGN_API_KEY env var
+def _load_gmgn_key() -> str:
+    """Load GMGN API key from ~/.config/gmgn/.env or environment."""
+    env_file = os.path.expanduser("~/.config/gmgn/.env")
+    if os.path.exists(env_file):
+        with open(env_file) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("GMGN_API_KEY="):
+                    return line.split("=", 1)[1]
+    return os.getenv("GMGN_API_KEY", "")
+
+GMGN_API_KEY = _load_gmgn_key()
+GMGN_BASE_URL = "https://gmgn.ai"
+
 RPC_WS_URL   = f"wss://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
 RPC_HTTP_URL = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
 
@@ -48,6 +63,67 @@ class TokenInfo:
     liquidity_sol: Optional[float] = None
     is_mutable: bool = True
     has_freeze_authority: bool = False
+    # GMGN stats (populated by get_gmgn_stats)
+    holder_count: Optional[int] = None
+    smart_money_count: Optional[int] = None
+    kol_count: Optional[int] = None
+    volume_24h_usd: Optional[float] = None
+    buy_volume_24h_usd: Optional[float] = None
+    sell_volume_24h_usd: Optional[float] = None
+    top_10_holder_rate: Optional[float] = None
+
+
+# ── GMGN API ──────────────────────────────────────────────────────────────────
+async def get_gmgn_stats(
+    session: aiohttp.ClientSession, mint: str
+) -> dict:
+    """Fetch holder count, smart money, KOL, volume, concentration from GMGN."""
+    if not GMGN_API_KEY:
+        return {}
+    url = f"{GMGN_BASE_URL}/v1/token/info"
+    params = {"chain": "sol", "address": mint}
+    headers = {"X-API-KEY": GMGN_API_KEY, "X-Secret-Key": GMGN_API_KEY}
+    try:
+        async with session.get(
+            url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
+        ) as resp:
+            if resp.status != 200:
+                log.debug(f"GMGN token info HTTP {resp.status} for {mint[:8]}...")
+                return {}
+            data = await resp.json()
+            return data.get("data", data) if isinstance(data, dict) else {}
+    except Exception as e:
+        log.debug(f"GMGN fetch error ({mint[:8]}...): {e}")
+        return {}
+
+
+def _fmt_vol(usd: Optional[float]) -> str:
+    """Format USD volume compactly."""
+    if usd is None:
+        return "n/a"
+    if usd >= 1_000_000:
+        return f"${usd / 1_000_000:.1f}M"
+    if usd >= 1_000:
+        return f"${usd / 1_000:.1f}K"
+    return f"${usd:,.0f}"
+
+
+def _apply_gmgn_stats(token: TokenInfo, info: dict) -> None:
+    """Populate TokenInfo with GMGN fields from a token info response."""
+    if not info:
+        return
+    token.holder_count = info.get("holder_count")
+    token.volume_24h_usd = info.get("liquidity")  # use liquidity as proxy
+    # Price object has 24h volume
+    price = info.get("price", {})
+    token.volume_24h_usd = price.get("volume_24h")
+    token.buy_volume_24h_usd = price.get("buy_volume_24h")
+    token.sell_volume_24h_usd = price.get("sell_volume_24h")
+    wallet_tags = info.get("wallet_tags_stat", {})
+    token.smart_money_count = wallet_tags.get("smart_wallets")
+    token.kol_count = wallet_tags.get("renowned_wallets")
+    stat = info.get("stat", {})
+    token.top_10_holder_rate = stat.get("top_10_holder_rate")
 
 
 # ── Telegram ──────────────────────────────────────────────────────────────────
@@ -58,6 +134,21 @@ async def send_telegram(session: aiohttp.ClientSession, token: TokenInfo):
     freeze_warn = "⚠️ FREEZE AUTH" if token.has_freeze_authority else "✅ No freeze"
     mutable_warn = "⚠️ Mutable" if token.is_mutable else "✅ Immutable"
 
+    # GMGN market stats block (only shown when data available)
+    gmgn_lines = ""
+    if token.holder_count is not None:
+        sm = str(token.smart_money_count) if token.smart_money_count else "0"
+        kol = str(token.kol_count) if token.kol_count else "0"
+        gmgn_lines = (
+            f"\n*Market:*\n"
+            f"  Holders: {token.holder_count:,}\n"
+            f"  Smart Money: {sm}  |  KOL: {kol}\n"
+            f"  Vol 24h: {_fmt_vol(token.volume_24h_usd)}  "
+            f"(B: {_fmt_vol(token.buy_volume_24h_usd)} / S: {_fmt_vol(token.sell_volume_24h_usd)})\n"
+        )
+        if token.top_10_holder_rate is not None:
+            gmgn_lines += f"  Top-10 hold: {token.top_10_holder_rate * 100:.1f}%\n"
+
     text = (
         f"🚨 *New Token Detected*\n\n"
         f"*Name:*    {token.name or 'Unknown'}\n"
@@ -66,10 +157,11 @@ async def send_telegram(session: aiohttp.ClientSession, token: TokenInfo):
         f"*Creator:* `{token.creator}`\n\n"
         f"*Supply:*     {token.supply:,}\n"
         f"*Decimals:*   {token.decimals}\n"
-        f"*Liquidity:*  {liquidity_str}\n\n"
+        f"*Liquidity:*  {liquidity_str}\n"
         f"*Checks:*\n"
         f"  {freeze_warn}\n"
-        f"  {mutable_warn}\n\n"
+        f"  {mutable_warn}\n"
+        f"{gmgn_lines}"
         f"*Time:* {token.timestamp}\n\n"
         f"🔗 [Birdeye](https://birdeye.so/token/{token.mint}) | "
         f"[Solscan](https://solscan.io/token/{token.mint}) | "
@@ -237,6 +329,10 @@ async def parse_new_token(
 
         # Liquidity check (async, non-blocking)
         token.liquidity_sol = await get_sol_liquidity(session, mint_address)
+
+        # GMGN stats (holder count, smart money, KOL, volume)
+        gmgn_info = await get_gmgn_stats(session, mint_address)
+        _apply_gmgn_stats(token, gmgn_info)
 
         return token
 
